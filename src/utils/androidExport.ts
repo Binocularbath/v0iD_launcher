@@ -49,7 +49,8 @@ export function generateAndroidProjectFiles(
             android:exported="true"
             android:launchMode="singleTask"
             android:stateNotNeeded="true"
-            android:excludeFromRecents="true">
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
@@ -178,8 +179,13 @@ object LauncherStore {
 
     data class LauncherItem(
         val name: String,
-        val packageName: String
-    )
+        val packageName: String,
+        val componentName: String = "",
+        val userSerial: Long = -1L
+    ) {
+        val uniqueKey: String
+            get() = "\${packageName}#\${userSerial}"
+    }
 
     data class HomeConfig(
         val items: List<LauncherItem>,
@@ -218,6 +224,8 @@ ${defaultAppsKotlin}
             val obj = JSONObject()
             obj.put("name", item.name)
             obj.put("packageName", item.packageName)
+            obj.put("componentName", item.componentName)
+            obj.put("userSerial", item.userSerial)
             arr.put(obj)
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
@@ -235,8 +243,10 @@ ${defaultAppsKotlin}
                 val obj = arr.getJSONObject(i)
                 val name = obj.optString("name").trim()
                 val pkg = obj.optString("packageName").trim()
+                val component = obj.optString("componentName").trim()
+                val serial = if (obj.has("userSerial")) obj.optLong("userSerial", -1L) else -1L
                 if (name.isNotEmpty() && pkg.isNotEmpty()) {
-                    result.add(LauncherItem(name, pkg))
+                    result.add(LauncherItem(name, pkg, component, serial))
                 }
             }
             result
@@ -247,12 +257,219 @@ ${defaultAppsKotlin}
 }
 `;
 
+  const installedAppsRepositoryKt = `package com.v0id.launcher
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.LauncherApps
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.UserHandle
+import android.os.UserManager
+import android.view.View
+import android.widget.Toast
+import java.text.Collator
+import java.util.Locale
+import java.util.concurrent.Executors
+
+/**
+ * Backend app discovery, caching, sorting, and launching helper.
+ * Patterns inspired by Olauncher (LauncherApps + UserManager multi-profile queries,
+ * background loading, locale-aware Collator sorting, and source-bounds app launch).
+ */
+object InstalledAppsRepository {
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var cachedApps: List<LauncherStore.LauncherItem>? = null
+
+    fun invalidate() {
+        cachedApps = null
+    }
+
+    fun getUserSerial(context: Context, user: UserHandle): Long {
+        return try {
+            val userManager = context.getSystemService(Context.USER_SERVICE) as UserManager
+            userManager.getSerialNumberForUser(user)
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    fun loadAsync(
+        context: Context,
+        onLoaded: (List<LauncherStore.LauncherItem>) -> Unit
+    ) {
+        val warm = cachedApps
+        if (warm != null) {
+            onLoaded(warm)
+            return
+        }
+
+        val appContext = context.applicationContext
+        executor.execute {
+            val apps = queryInstalledApps(appContext)
+            cachedApps = apps
+            mainHandler.post {
+                onLoaded(apps)
+            }
+        }
+    }
+
+    fun warmUp(context: Context) {
+        if (cachedApps != null) return
+        val appContext = context.applicationContext
+        executor.execute {
+            if (cachedApps == null) {
+                cachedApps = queryInstalledApps(appContext)
+            }
+        }
+    }
+
+    fun launchApp(
+        context: Context,
+        item: LauncherStore.LauncherItem,
+        sourceView: View?
+    ) {
+        try {
+            val launcherApps =
+                context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+            val userManager =
+                context.getSystemService(Context.USER_SERVICE) as? UserManager
+
+            if (launcherApps != null && userManager != null) {
+                val targetUser = resolveUser(userManager, item.userSerial)
+                val component = if (item.componentName.isNotEmpty()) {
+                    ComponentName.unflattenFromString(item.componentName)
+                } else {
+                    launcherApps.getActivityList(item.packageName, targetUser)
+                        .firstOrNull()
+                        ?.componentName
+                }
+
+                if (component != null) {
+                    val sourceBounds = sourceView?.let { view ->
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+                    }
+                    launcherApps.startMainActivity(component, targetUser, sourceBounds, null)
+                    return
+                }
+            }
+
+            val fallbackIntent =
+                context.packageManager.getLaunchIntentForPackage(item.packageName)
+            if (fallbackIntent != null) {
+                fallbackIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(fallbackIntent)
+            } else {
+                Toast.makeText(
+                    context,
+                    "\${item.name} is not installed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(
+                context,
+                "Could not open \${item.name}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun resolveUser(userManager: UserManager, userSerial: Long): UserHandle {
+        if (userSerial >= 0L) {
+            val resolved = userManager.getUserForSerialNumber(userSerial)
+            if (resolved != null) return resolved
+        }
+        return Process.myUserHandle()
+    }
+
+    private fun queryInstalledApps(context: Context): List<LauncherStore.LauncherItem> {
+        val selfPkg = context.packageName
+        val items = LinkedHashMap<String, LauncherStore.LauncherItem>()
+
+        try {
+            val launcherApps =
+                context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+            val userManager =
+                context.getSystemService(Context.USER_SERVICE) as? UserManager
+
+            if (launcherApps != null && userManager != null) {
+                val profiles = userManager.userProfiles
+                for (profile in profiles) {
+                    val serial = userManager.getSerialNumberForUser(profile)
+                    val activities = launcherApps.getActivityList(null, profile)
+                    for (activity in activities) {
+                        val pkg = activity.applicationInfo.packageName
+                        if (pkg == selfPkg) continue
+                        val label = activity.label?.toString()?.trim().orEmpty()
+                        if (label.isEmpty()) continue
+                        val key = "\${pkg}#\${serial}"
+                        if (!items.containsKey(key)) {
+                            items[key] = LauncherStore.LauncherItem(
+                                name = label,
+                                packageName = pkg,
+                                componentName = activity.componentName.flattenToString(),
+                                userSerial = serial
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall back to PackageManager below
+        }
+
+        if (items.isEmpty()) {
+            val pm = context.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(mainIntent, 0)
+            for (info in resolved) {
+                val pkg = info.activityInfo.packageName
+                if (pkg == selfPkg) continue
+                val key = "\${pkg}#-1"
+                if (!items.containsKey(key)) {
+                    val component = ComponentName(pkg, info.activityInfo.name).flattenToString()
+                    items[key] = LauncherStore.LauncherItem(
+                        name = info.loadLabel(pm).toString().trim(),
+                        packageName = pkg,
+                        componentName = component,
+                        userSerial = -1L
+                    )
+                }
+            }
+        }
+
+        val collator = Collator.getInstance(Locale.getDefault()).apply {
+            strength = Collator.PRIMARY
+        }
+
+        return items.values.sortedWith { a, b ->
+            val cmp = collator.compare(a.name, b.name)
+            if (cmp != 0) cmp else a.packageName.compareTo(b.packageName)
+        }
+    }
+}
+`;
+
   const mainActivityKt = `package com.v0id.launcher
 
+import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.os.UserHandle
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -263,21 +480,79 @@ import android.widget.LinearLayout
 import android.widget.RelativeLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var appsContainer: LinearLayout
+    private var lastRenderedConfig: LauncherStore.HomeConfig? = null
+    private var launcherAppsService: LauncherApps? = null
+
+    private val packageCallback = object : LauncherApps.Callback() {
+        override fun onPackageRemoved(packageName: String, user: UserHandle) {
+            InstalledAppsRepository.invalidate()
+            val serial = InstalledAppsRepository.getUserSerial(this@MainActivity, user)
+            val current = LauncherStore.load(this@MainActivity)
+            val filtered = current.items.filterNot {
+                it.packageName == packageName && (it.userSerial == -1L || it.userSerial == serial)
+            }
+            if (filtered.size != current.items.size) {
+                val updated = current.copy(items = filtered)
+                LauncherStore.save(this@MainActivity, updated)
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        renderIfChanged(updated)
+                    }
+                }
+            }
+        }
+
+        override fun onPackageAdded(packageName: String, user: UserHandle) {
+            InstalledAppsRepository.invalidate()
+        }
+
+        override fun onPackageChanged(packageName: String, user: UserHandle) {
+            InstalledAppsRepository.invalidate()
+        }
+
+        override fun onPackagesAvailable(
+            packageNames: Array<out String>,
+            user: UserHandle,
+            replacing: Boolean
+        ) {
+            InstalledAppsRepository.invalidate()
+        }
+
+        override fun onPackagesUnavailable(
+            packageNames: Array<out String>,
+            user: UserHandle,
+            replacing: Boolean
+        ) {
+            if (!replacing) {
+                InstalledAppsRepository.invalidate()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildHomeScreen())
+
+        // Pre-warm the installed apps cache off the UI thread so Settings opens immediately
+        InstalledAppsRepository.warmUp(this)
+
+        launcherAppsService = getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+        launcherAppsService?.registerCallback(packageCallback)
     }
 
     override fun onResume() {
         super.onResume()
-        renderApps(LauncherStore.load(this))
+        renderIfChanged(LauncherStore.load(this))
+    }
+
+    override fun onDestroy() {
+        launcherAppsService?.unregisterCallback(packageCallback)
+        super.onDestroy()
     }
 
     override fun onBackPressed() {
@@ -355,6 +630,12 @@ class MainActivity : AppCompatActivity() {
         return root
     }
 
+    private fun renderIfChanged(config: LauncherStore.HomeConfig) {
+        if (config == lastRenderedConfig) return
+        lastRenderedConfig = config
+        renderApps(config)
+    }
+
     private fun renderApps(config: LauncherStore.HomeConfig) {
         appsContainer.removeAllViews()
 
@@ -402,21 +683,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(2), 0, dp(2))
             isClickable = true
             isFocusable = true
-            setOnClickListener { launchApp(item) }
-        }
-    }
-
-    private fun launchApp(item: LauncherStore.LauncherItem) {
-        try {
-            val intent = packageManager.getLaunchIntentForPackage(item.packageName)
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-            } else {
-                Toast.makeText(this, "\${item.name} is not installed", Toast.LENGTH_SHORT).show()
+            setOnClickListener { view ->
+                InstalledAppsRepository.launchApp(this@MainActivity, item, view)
             }
-        } catch (_: Exception) {
-            Toast.makeText(this, "Could not open \${item.name}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -529,73 +798,82 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun renderAppsList(container: LinearLayout) {
-        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-        val installed = packageManager.queryIntentActivities(mainIntent, 0)
-            .filter { it.activityInfo.packageName != packageName }
-            .distinctBy { it.activityInfo.packageName }
-            .map {
-                LauncherStore.LauncherItem(
-                    name = it.loadLabel(packageManager).toString(),
-                    packageName = it.activityInfo.packageName
-                )
+        val selectedKeys = config.items.map { it.uniqueKey }.toMutableSet()
+        val legacySelectedPackages = config.items
+            .filter { it.userSerial == -1L }
+            .map { it.packageName }
+            .toMutableSet()
+
+        InstalledAppsRepository.loadAsync(this) { installed ->
+            if (isFinishing || isDestroyed || activeTab != "apps") return@loadAsync
+
+            container.removeAllViews()
+
+            if (installed.isEmpty()) {
+                container.addView(TextView(this).apply {
+                    text = "No installed apps found."
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setPadding(0, dp(12), 0, dp(12))
+                })
+                return@loadAsync
             }
-            .sortedBy { it.name.lowercase() }
 
-        if (installed.isEmpty()) {
-            container.addView(TextView(this).apply {
-                text = "No installed apps found."
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setPadding(0, dp(12), 0, dp(12))
-            })
-            return
-        }
-
-        installed.forEachIndexed { index, app ->
-            val row = TextView(this).apply {
-                text = app.name
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, config.textSizeSp.toFloat())
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setPadding(dp(12), dp(4), dp(12), dp(4))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    if (index < installed.size - 1) {
-                        bottomMargin = dp(config.rowSpacingDp)
+            installed.forEachIndexed { index, app ->
+                val row = TextView(this).apply {
+                    text = app.name
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, config.textSizeSp.toFloat())
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setPadding(dp(12), dp(4), dp(12), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (index < installed.size - 1) {
+                            bottomMargin = dp(config.rowSpacingDp)
+                        }
                     }
                 }
-            }
 
-            fun applyHighlight() {
-                val selected = config.items.any { it.packageName == app.packageName }
-                val bg = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(if (selected) Color.WHITE else Color.BLACK)
+                fun isSelected(): Boolean {
+                    return selectedKeys.contains(app.uniqueKey) ||
+                        legacySelectedPackages.contains(app.packageName)
                 }
-                row.background = bg
-                row.setTextColor(if (selected) Color.BLACK else Color.WHITE)
-            }
 
-            applyHighlight()
-
-            row.setOnClickListener {
-                val exists = config.items.any { it.packageName == app.packageName }
-                val nextItems = if (exists) {
-                    config.items.filterNot { it.packageName == app.packageName }
-                } else {
-                    config.items + app
+                fun applyHighlight() {
+                    val selected = isSelected()
+                    val bg = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(if (selected) Color.WHITE else Color.BLACK)
+                    }
+                    row.background = bg
+                    row.setTextColor(if (selected) Color.BLACK else Color.WHITE)
                 }
-                updateConfig(config.copy(items = nextItems))
+
                 applyHighlight()
-            }
 
-            container.addView(row)
+                row.setOnClickListener {
+                    val selected = isSelected()
+                    val nextItems = if (selected) {
+                        selectedKeys.remove(app.uniqueKey)
+                        legacySelectedPackages.remove(app.packageName)
+                        config.items.filterNot {
+                            it.uniqueKey == app.uniqueKey ||
+                                (it.userSerial == -1L && it.packageName == app.packageName)
+                        }
+                    } else {
+                        selectedKeys.add(app.uniqueKey)
+                        config.items + app
+                    }
+                    updateConfig(config.copy(items = nextItems))
+                    applyHighlight()
+                }
+
+                container.addView(row)
+            }
         }
     }
 
@@ -736,6 +1014,19 @@ class SettingsActivity : AppCompatActivity() {
 
   const setupNotes = `# v0iD_launcher — Native Android Launcher (Android 5.0–15)
 
+> **Vibe-coded notice:** This project is **100% vibe coded** — generated and iterated through prompts, not hand-written line by line by a software engineer. Review the code and use it at your own risk.
+
+## Inspiration & Credits
+v0iD_launcher was inspired by **Olauncher** (https://github.com/tanujnotes/Olauncher). Olauncher is a great minimalist launcher, but it didn't do exactly what I wanted here, so I created v0iD_launcher.
+
+Backend smoothness patterns borrowed from Olauncher (without adding Olauncher's UI features):
+- \`LauncherApps\` + \`UserManager\` for querying and launching apps cleanly across user/work profiles (API 21+), with \`PackageManager\` fallback
+- Source-bounds \`startMainActivity\` launch animations from the tapped row
+- Background executor app loading and in-memory caching so Settings opens instantly without blocking the UI thread
+- Locale-aware \`Collator\` alphabetical sorting
+- \`LauncherApps.Callback\` live updates when apps are installed, updated, or uninstalled (automatically dropping uninstalled apps from the home list)
+- Diffed home screen renders and \`configChanges\` handling to avoid unnecessary view rebuilds and preserve scroll position
+
 ## What is included in this ZIP
 - Native Android Studio / Gradle Kotlin launcher (no WebView) with minSdk = 21 (Android 5.0 Lollipop), compileSdk = 30, targetSdk = 30 (Android 11).
 - Pure black (#000000) & white (#FFFFFF) single-column, left-aligned, scrollable text-only Home Screen (MainActivity.kt) with app names shown as-is.
@@ -764,6 +1055,11 @@ class SettingsActivity : AppCompatActivity() {
       path: 'app/src/main/java/com/v0id/launcher/LauncherStore.kt',
       label: 'LauncherStore.kt',
       content: launcherStoreKt,
+    },
+    {
+      path: 'app/src/main/java/com/v0id/launcher/InstalledAppsRepository.kt',
+      label: 'InstalledAppsRepository.kt',
+      content: installedAppsRepositoryKt,
     },
     {
       path: 'app/src/main/AndroidManifest.xml',

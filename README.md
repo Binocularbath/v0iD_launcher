@@ -4,10 +4,29 @@
 
 A minimalist, text-only Android launcher. Pure black background, white text, nothing else.
 
+## Inspiration & Why This Exists
+
+**v0iD_launcher** was inspired by [**Olauncher**](https://github.com/tanujnotes/Olauncher). Olauncher is an awesome minimalist launcher and the two apps share a similar spirit, but Olauncher didn't do *exactly* what this app does — so I created v0iD_launcher instead.
+
+Rather than copying Olauncher's features, v0iD_launcher only borrows from the **smoothness of its Android backend** to keep the launcher snappy, lightweight, and reliable.
+
+### Changes Inspired by Olauncher (Disclosed)
+
+Every backend change inspired by Olauncher is listed below:
+
+1. **`LauncherApps` + `UserManager` multi-profile querying & launching**: Queries launchable apps across user profiles (including work profiles / cloned apps on API 21+) and launches them directly via `LauncherApps.startMainActivity`, with a `PackageManager` fallback.
+2. **Smooth source-bounds app launch animations**: Passes the tapped row's on-screen `Rect` bounds into `startMainActivity` so Android animates apps open cleanly from the text you tapped.
+3. **Background app scanning & in-memory caching (`InstalledAppsRepository`)**: Loads installed apps on a background thread (`ExecutorService`), pre-warms the cache when the launcher starts, and reuses the cached list so opening **Settings → Apps** stays responsive instead of freezing the UI thread.
+4. **Locale-aware `Collator` sorting**: Sorts app labels using `Collator` for the device locale rather than basic `.lowercase()` sorting, so accented and non-Latin app names order naturally.
+5. **Live package tracking (`LauncherApps.Callback`)**: Listens for app installs, updates, and uninstalls to refresh the cache automatically and remove uninstalled apps from the home screen without manual cleanup.
+6. **Avoided unnecessary UI rebuilds**: Tracks the last rendered home configuration in `MainActivity` so returning from another app doesn't tear down and recreate the list (preserving scroll position), and declares `configChanges` on `MainActivity` so orientation/size changes don't restart the home screen.
+
+No Olauncher UI features (gestures, search bar, quotes, renaming, hiding drawers, duplicate clocks, wallpapers, or A–Z side navigation) were added.
+
 ## What It Does
 
 - **Pure black & white**: `#000000` background and `#FFFFFF` text — no app icons, widgets, folders, wallpapers, or notification badges.
-- **Installed apps only**: Lists apps installed on your device (Play Store, F-Droid, etc.) using Android's `PackageManager`. No custom shortcuts, URLs, or presets.
+- **Installed apps only**: Lists apps installed on your device (Play Store, F-Droid, etc.). No custom shortcuts, URLs, or presets.
 - **Single column, left aligned**: Displays app names as-is in one clean vertical column.
 - **Natural scrolling**: Short lists center vertically; longer lists scroll smoothly up and down with no A–Z side navigation or forced shrinking.
 - **Zero duplicate chrome**: Relies on Android's standard status bar clock and system navigation buttons.
@@ -46,7 +65,7 @@ The launcher itself is a native Kotlin Android app (no WebView):
 
 ## Interactive Browser Preview
 
-This repository also includes an interactive Android phone preview built with React, TypeScript, Vite, and Tailwind CSS. The preview uses a stand-in list of common apps in place of Android's `PackageManager`.
+This repository also includes an interactive Android phone preview built with React, TypeScript, Vite, and Tailwind CSS. The preview uses a stand-in list of common apps in place of Android's `LauncherApps` / `PackageManager`.
 
 ```bash
 npm install
