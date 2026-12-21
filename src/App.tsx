@@ -73,6 +73,24 @@ export default function App() {
     });
   };
 
+  const handleAppInfo = (app: LauncherApp) => {
+    setLaunchNotice({
+      appName: app.name,
+      target: app.packageName,
+      message: `App info: ${app.packageName}`,
+    });
+  };
+
+  const handleUninstallApp = (app: LauncherApp) => {
+    const nextApps = settings.apps.filter((item) => item.id !== app.id);
+    updateSettings({ ...settings, apps: nextApps });
+    setLaunchNotice({
+      appName: app.name,
+      target: app.packageName,
+      message: `Removed from preview (${app.packageName})`,
+    });
+  };
+
   if (isSettingsOpen) {
     return (
       <SettingsModal
@@ -88,6 +106,8 @@ export default function App() {
       settings={settings}
       onOpenSettings={openSettings}
       onLaunchApp={handleLaunchApp}
+      onAppInfo={handleAppInfo}
+      onUninstallApp={handleUninstallApp}
       launchNotice={launchNotice}
       onDismissNotice={() => setLaunchNotice(null)}
     />

@@ -31,6 +31,9 @@ export function generateAndroidProjectFiles(
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!-- Allows pulling down the notification shade on swipe-down gesture -->
+    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -64,6 +67,20 @@ export function generateAndroidProjectFiles(
             android:exported="false"
             android:label="Launcher Settings"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- Optional accessibility service used solely for double-tap screen lock (Android 9+) -->
+        <service
+            android:name=".LockAccessibilityService"
+            android:exported="true"
+            android:label="v0iD_launcher"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service" />
+        </service>
     </application>
 </manifest>
 `;
@@ -150,6 +167,77 @@ dependencies {
         <item name="android:textColor">@android:color/white</item>
     </style>
 </resources>
+`;
+
+  const stringsXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Lets v0iD_launcher lock the screen when you double-tap empty space on the home screen (Android 9+). Does not read screen content.</string>
+</resources>
+`;
+
+  const accessibilityServiceXml = `<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_service_description" />
+`;
+
+  const lockAccessibilityServiceKt = `package com.v0id.launcher
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.os.Build
+import android.view.accessibility.AccessibilityEvent
+
+/**
+ * Minimal optional AccessibilityService used only to lock the screen on double-tap
+ * (Android 9+) without breaking biometric unlock, matching Olauncher's pattern.
+ * Does not inspect or retrieve screen content.
+ */
+class LockAccessibilityService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: LockAccessibilityService? = null
+            private set
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Unused — no screen content is read
+    }
+
+    override fun onInterrupt() {
+        // Unused
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        instance = null
+        super.onDestroy()
+    }
+
+    fun lockScreen(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        } else {
+            false
+        }
+    }
+
+    fun expandNotifications(): Boolean {
+        return performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+    }
+}
 `;
 
   const defaultAppsKotlin = visibleApps
@@ -264,11 +352,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.UserHandle
 import android.os.UserManager
+import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import java.text.Collator
@@ -383,6 +473,83 @@ object InstalledAppsRepository {
         }
     }
 
+    fun openAppInfo(
+        context: Context,
+        item: LauncherStore.LauncherItem,
+        sourceView: View?
+    ) {
+        try {
+            val launcherApps =
+                context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+            val userManager =
+                context.getSystemService(Context.USER_SERVICE) as? UserManager
+
+            if (launcherApps != null && userManager != null) {
+                val targetUser = resolveUser(userManager, item.userSerial)
+                val component = if (item.componentName.isNotEmpty()) {
+                    ComponentName.unflattenFromString(item.componentName)
+                } else {
+                    launcherApps.getActivityList(item.packageName, targetUser)
+                        .firstOrNull()
+                        ?.componentName
+                }
+
+                if (component != null) {
+                    val sourceBounds = sourceView?.let { view ->
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+                    }
+                    launcherApps.startAppDetailsActivity(component, targetUser, sourceBounds, null)
+                    return
+                }
+            }
+
+            val fallbackIntent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:\${item.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallbackIntent)
+        } catch (_: Exception) {
+            Toast.makeText(
+                context,
+                "Could not open app info for \${item.name}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun requestUninstall(
+        context: Context,
+        item: LauncherStore.LauncherItem
+    ) {
+        try {
+            val intent = Intent(
+                Intent.ACTION_DELETE,
+                Uri.parse("package:\${item.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val userManager =
+                    context.getSystemService(Context.USER_SERVICE) as? UserManager
+                if (userManager != null && item.userSerial >= 0L) {
+                    val targetUser = userManager.getUserForSerialNumber(item.userSerial)
+                    if (targetUser != null) {
+                        putExtra(Intent.EXTRA_USER, targetUser)
+                    }
+                }
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(
+                context,
+                "Could not uninstall \${item.name}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     private fun resolveUser(userManager: UserManager, userSerial: Long): UserHandle {
         if (userSerial >= 0L) {
             val resolved = userManager.getUserForSerialNumber(userSerial)
@@ -463,16 +630,21 @@ object InstalledAppsRepository {
 
   const mainActivityKt = `package com.v0id.launcher
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.os.UserHandle
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageButton
@@ -480,11 +652,15 @@ import android.widget.LinearLayout
 import android.widget.RelativeLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var appsContainer: LinearLayout
+    private lateinit var scrollView: ScrollView
+    private lateinit var gestureDetector: GestureDetector
     private var lastRenderedConfig: LauncherStore.HomeConfig? = null
     private var launcherAppsService: LauncherApps? = null
 
@@ -536,6 +712,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        gestureDetector = GestureDetector(this, HomeGestureListener())
         setContentView(buildHomeScreen())
 
         // Pre-warm the installed apps cache off the UI thread so Settings opens immediately
@@ -543,6 +720,11 @@ class MainActivity : AppCompatActivity() {
 
         launcherAppsService = getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
         launcherAppsService?.registerCallback(packageCallback)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        gestureDetector.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onResume() {
@@ -605,7 +787,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
 
-        val scrollView = ScrollView(this).apply {
+        scrollView = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             addView(
@@ -686,6 +868,118 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { view ->
                 InstalledAppsRepository.launchApp(this@MainActivity, item, view)
             }
+            setOnLongClickListener { view ->
+                showAppMenu(item, view)
+                true
+            }
+        }
+    }
+
+    private fun showAppMenu(item: LauncherStore.LauncherItem, anchorView: View) {
+        val options = arrayOf("App Info", "Uninstall")
+        val dialog = AlertDialog.Builder(
+            this,
+            androidx.appcompat.R.style.Theme_AppCompat_Dialog_Alert
+        )
+            .setTitle(item.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> InstalledAppsRepository.openAppInfo(this, item, anchorView)
+                    1 -> InstalledAppsRepository.requestUninstall(this, item)
+                }
+            }
+            .create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.black)
+        dialog.show()
+    }
+
+    private fun isPointOnChildView(rawX: Float, rawY: Float): Boolean {
+        val loc = IntArray(2)
+        for (i in 0 until appsContainer.childCount) {
+            val child = appsContainer.getChildAt(i)
+            if (child !is TextView || !child.isClickable) continue
+            child.getLocationOnScreen(loc)
+            if (
+                rawX >= loc[0] &&
+                rawX <= loc[0] + child.width &&
+                rawY >= loc[1] &&
+                rawY <= loc[1] + child.height
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun handleDoubleTapLock() {
+        val service = LockAccessibilityService.instance
+        if (service != null && service.lockScreen()) {
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            Toast.makeText(
+                this,
+                "Double-tap lock requires Android 9 or newer",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        Toast.makeText(
+            this,
+            "Enable v0iD_launcher in Accessibility to lock screen",
+            Toast.LENGTH_SHORT
+        ).show()
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            // Ignore if settings cannot be opened
+        }
+    }
+
+    @SuppressLint("WrongConstant", "PrivateApi")
+    private fun expandNotificationShade() {
+        try {
+            val statusBarService = getSystemService("statusbar")
+            if (statusBarService != null) {
+                val statusBarManager = Class.forName("android.app.StatusBarManager")
+                val method = statusBarManager.getMethod("expandNotificationsPanel")
+                method.invoke(statusBarService)
+                return
+            }
+        } catch (_: Exception) {
+            // Fall back to AccessibilityService global action
+        }
+        LockAccessibilityService.instance?.expandNotifications()
+    }
+
+    private inner class HomeGestureListener : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (!isPointOnChildView(e.rawX, e.rawY)) {
+                handleDoubleTapLock()
+                return true
+            }
+            return false
+        }
+
+        override fun onFling(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            velocityX: Float,
+            velocityY: Float
+        ): Boolean {
+            val start = e1 ?: return false
+            val dy = e2.rawY - start.rawY
+            val dx = e2.rawX - start.rawX
+            if (
+                !scrollView.canScrollVertically(-1) &&
+                dy > dp(56) &&
+                dy > kotlin.math.abs(dx) * 1.4f &&
+                velocityY > kotlin.math.abs(velocityX)
+            ) {
+                expandNotificationShade()
+                return true
+            }
+            return false
         }
     }
 
@@ -1019,7 +1313,10 @@ class SettingsActivity : AppCompatActivity() {
 ## Inspiration & Credits
 v0iD_launcher was inspired by **Olauncher** (https://github.com/tanujnotes/Olauncher). Olauncher is a great minimalist launcher, but it didn't do exactly what I wanted here, so I created v0iD_launcher.
 
-Backend smoothness patterns borrowed from Olauncher (without adding Olauncher's UI features):
+Features & backend patterns borrowed from Olauncher:
+- **Long-press an app** for **App Info** (\`LauncherApps.startAppDetailsActivity\`) and **Uninstall** (\`ACTION_DELETE\`)
+- **Swipe down** from the top of the home screen to pull down the notification shade (\`StatusBarManager\` with \`AccessibilityService\` fallback)
+- **Double-tap empty space** to lock the screen via a minimal optional \`AccessibilityService\` (\`GLOBAL_ACTION_LOCK_SCREEN\` on Android 9+) so biometric unlock keeps working
 - \`LauncherApps\` + \`UserManager\` for querying and launching apps cleanly across user/work profiles (API 21+), with \`PackageManager\` fallback
 - Source-bounds \`startMainActivity\` launch animations from the tapped row
 - Background executor app loading and in-memory caching so Settings opens instantly without blocking the UI thread
@@ -1062,9 +1359,24 @@ Backend smoothness patterns borrowed from Olauncher (without adding Olauncher's 
       content: installedAppsRepositoryKt,
     },
     {
+      path: 'app/src/main/java/com/v0id/launcher/LockAccessibilityService.kt',
+      label: 'LockAccessibilityService.kt',
+      content: lockAccessibilityServiceKt,
+    },
+    {
       path: 'app/src/main/AndroidManifest.xml',
       label: 'AndroidManifest.xml',
       content: manifestXml,
+    },
+    {
+      path: 'app/src/main/res/values/strings.xml',
+      label: 'strings.xml',
+      content: stringsXml,
+    },
+    {
+      path: 'app/src/main/res/xml/accessibility_service.xml',
+      label: 'accessibility_service.xml',
+      content: accessibilityServiceXml,
     },
     {
       path: 'app/build.gradle.kts',
