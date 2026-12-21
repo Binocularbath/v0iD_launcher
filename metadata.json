@@ -1,0 +1,6 @@
+{
+  "name": "MonoCast Launcher",
+  "description": "Minimalist single-screen, text-only black and white media launcher for dedicated self-hosted media phones.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
